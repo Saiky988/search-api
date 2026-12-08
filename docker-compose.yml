@@ -1,0 +1,11 @@
+services:
+  vps-search-api:
+    build: .
+    container_name: vps-search-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:${PORT:-8090}:${PORT:-8090}"
+    mem_limit: 512m
+    cpus: "1.0"

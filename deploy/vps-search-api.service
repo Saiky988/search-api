@@ -1,0 +1,20 @@
+[Unit]
+Description=VPS Search Microservice (FastAPI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/vps-search-api
+EnvironmentFile=/home/ubuntu/vps-search-api/.env
+ExecStart=/home/ubuntu/vps-search-api/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8090 --workers 2
+Restart=always
+RestartSec=3
+MemoryMax=512M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
