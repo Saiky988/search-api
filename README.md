@@ -1,4 +1,4 @@
-# VPS Search Microservice (`search-api`)
+# VPS Search Microservice (`vps-search-api`)
 
 Microservice tìm kiếm web thời gian thực, trích xuất nội dung trang web (RAG) và tìm kiếm ngược bằng hình ảnh (Reverse Image Search) viết bằng **Python FastAPI**, chạy trực tiếp trên Ubuntu/Debian VPS — **100% miễn phí, không cần API key trả phí**.
 
@@ -64,7 +64,7 @@ vps-search-api/
 
 ## 1. Push dự án lên GitHub (từ máy cá nhân)
 
-Sau khi giải nén `search-api.zip`, chạy các lệnh sau trong thư mục `vps-search-api`:
+Sau khi giải nén `vps-search-api.zip`, chạy các lệnh sau trong thư mục `vps-search-api`:
 
 ```bash
 cd vps-search-api
@@ -72,7 +72,7 @@ git init
 git add .
 git commit -m "feat: initial vps-search-api microservice"
 git branch -M main
-git remote add origin https://github.com/Saiky988/search-api.git
+git remote add origin https://github.com/<USERNAME>/vps-search-api.git
 git push -u origin main
 ```
 

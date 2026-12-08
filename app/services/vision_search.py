@@ -8,7 +8,7 @@ import json
 import logging
 import re
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -31,12 +31,20 @@ BROWSER_HEADERS = {
 
 BING_KNOWLEDGE_URL = "https://www.bing.com/images/api/custom/knowledge"
 BING_SBI_URL = "https://www.bing.com/images/search?view=detailv2&iss=sbiupload&FORM=SBIHMP"
+BING_SBI_BY_URL = "https://www.bing.com/images/search"
 GOOGLE_LENS_UPLOAD_URL = "https://lens.google.com/v3/upload"
+GOOGLE_LENS_BY_URL = "https://lens.google.com/uploadbyurl"
 YANDEX_UPLOAD_URL = "https://yandex.com/images-apphost/image-download"
 TRACE_MOE_URL = "https://api.trace.moe/search?anilistInfo"
 
 RE_DATA_URI = re.compile(r"^data:(?P<mime>[^;]+);base64,(?P<data>.+)$", re.DOTALL)
 RE_LENS_QUOTED_TITLES = re.compile(r'"(https?://[^"]+)"[^"\[\]]{0,120}"([^"\\]{4,140})"')
+RE_BING_EMBEDDED_MATCH = re.compile(
+    r'"name"\s*:\s*"([^"\\]{3,160})"[^\}]{0,400}"hostPageUrl"\s*:\s*"(https?://[^"]+)"'
+)
+RE_BING_BEST_GUESS = re.compile(
+    r'"actionType"\s*:\s*"BestRepresentativeQuery"[^\}]{0,250}"displayName"\s*:\s*"([^"\\]{2,120})"'
+)
 
 
 def _extract_domain(url: str) -> str:
@@ -44,6 +52,13 @@ def _extract_domain(url: str) -> str:
         return (urlparse(url).hostname or "").lower().removeprefix("www.")
     except Exception:
         return ""
+
+
+def _unescape_json_str(raw: str) -> str:
+    try:
+        return json.loads(f'"{raw}"')
+    except Exception:
+        return raw
 
 
 def _decode_base64_image(raw: str, default_mime: str) -> tuple[bytes, str]:
@@ -99,7 +114,9 @@ def _dedupe_matches(items: list[VisionMatchItem], limit: int) -> list[VisionMatc
     return out
 
 
-def _parse_bing_knowledge_json(data: dict[str, Any], max_matches: int) -> tuple[list[str], list[VisionMatchItem], list[str]]:
+def _parse_bing_knowledge_json(
+    data: dict[str, Any], max_matches: int
+) -> tuple[list[str], list[VisionMatchItem], list[str]]:
     best_guess: list[str] = []
     matches: list[VisionMatchItem] = []
     similar_images: list[str] = []
@@ -145,93 +162,149 @@ def _parse_bing_knowledge_json(data: dict[str, Any], max_matches: int) -> tuple[
     return best_guess[:8], _dedupe_matches(matches, max_matches), similar_images
 
 
+def _parse_bing_html(html: str, max_matches: int) -> tuple[list[str], list[VisionMatchItem]]:
+    best_guess: list[str] = []
+    matches: list[VisionMatchItem] = []
+
+    # 1. Embedded JSON blocks inside Bing HTML response
+    for guess in RE_BING_BEST_GUESS.findall(html):
+        clean = _unescape_json_str(guess).strip()
+        if clean and clean not in best_guess:
+            best_guess.append(clean)
+
+    for raw_title, raw_url in RE_BING_EMBEDDED_MATCH.findall(html):
+        title = _unescape_json_str(raw_title).strip()
+        url = _unescape_json_str(raw_url).strip()
+        if title and url.startswith(("http://", "https://")):
+            matches.append(VisionMatchItem(title=title, url=url, domain=_extract_domain(url)))
+            if len(matches) >= max_matches * 2:
+                break
+
+    # 2. Classic DOM selectors fallback
+    if not best_guess or not matches:
+        soup = BeautifulSoup(html, "html.parser")
+        for sel in (".bestGuess", ".ent_cnt .tit", ".richEntityTitle", "h2.b_entityTitle"):
+            for el in soup.select(sel):
+                txt = el.get_text(" ", strip=True)
+                if txt and txt not in best_guess:
+                    best_guess.append(txt)
+
+        for a in soup.select("a.tit, a.ptitle, .pagesIncluding a[href^='http']"):
+            title = a.get_text(" ", strip=True)
+            href = str(a.get("href") or "").strip()
+            if title and href.startswith(("http://", "https://")):
+                matches.append(VisionMatchItem(title=title, url=href, domain=_extract_domain(href)))
+
+    return best_guess[:8], _dedupe_matches(matches, max_matches)
+
+
 async def _search_bing_visual(
     client: httpx.AsyncClient,
-    image_bytes: bytes,
+    image_bytes: bytes | None,
     mime_type: str,
+    image_url: str | None,
     max_matches: int,
+    attempts: list[str],
 ) -> VisionSearchResponse | None:
-    """Engine 1: Bing Visual Search knowledge endpoint with HTML sbiupload fallback."""
-    knowledge_req = {
-        "knowledgeRequest": {
-            "invokedSkills": [
-                "BestRepresentativeQuery",
-                "PagesIncluding",
-                "SimilarImages",
-                "RelatedSearches",
-                "EntityLinking",
-            ],
-            "invokedSkillsRequestData": {"enableEntityData": True},
-        }
-    }
-    ext = "png" if "png" in mime_type else ("webp" if "webp" in mime_type else "jpg")
-    files = {
-        "knowledgeRequest": (None, json.dumps(knowledge_req), "application/json"),
-        "image": (f"query.{ext}", image_bytes, mime_type),
-    }
+    """Engine 1: Bing Visual Search knowledge JSON endpoint + HTML sbiupload fallback."""
+    invoked_skills = [
+        "BestRepresentativeQuery",
+        "PagesIncluding",
+        "SimilarImages",
+        "RelatedSearches",
+        "EntityLinking",
+    ]
 
-    # Attempt 1A: Bing custom knowledge JSON endpoint
+    # Attempt 1A: Bing custom knowledge JSON endpoint (URL mode or binary upload mode)
     try:
-        resp = await client.post(
-            BING_KNOWLEDGE_URL,
-            params={"mkt": "vi-VN", "setlang": "vi"},
-            headers={**BROWSER_HEADERS, "Referer": "https://www.bing.com/visualsearch"},
-            files=files,
-        )
-        if resp.status_code == 200 and "application/json" in (resp.headers.get("content-type") or ""):
-            parsed = resp.json()
-            best_guess, matches, similar = _parse_bing_knowledge_json(parsed, max_matches)
-            if best_guess or matches:
-                return VisionSearchResponse(
-                    ok=True,
-                    engine="bing_visual_knowledge",
-                    best_guess=best_guess,
-                    matches=matches,
-                    similar_images=similar,
-                )
+        if image_url:
+            knowledge_req: dict[str, Any] = {
+                "imageInfo": {"url": image_url},
+                "knowledgeRequest": {
+                    "invokedSkills": invoked_skills,
+                    "invokedSkillsRequestData": {"enableEntityData": True},
+                },
+            }
+            files: dict[str, Any] = {
+                "knowledgeRequest": (None, json.dumps(knowledge_req), "application/json"),
+            }
+        elif image_bytes:
+            knowledge_req = {
+                "knowledgeRequest": {
+                    "invokedSkills": invoked_skills,
+                    "invokedSkillsRequestData": {"enableEntityData": True},
+                }
+            }
+            ext = "png" if "png" in mime_type else ("webp" if "webp" in mime_type else "jpg")
+            files = {
+                "knowledgeRequest": (None, json.dumps(knowledge_req), "application/json"),
+                "image": (f"query.{ext}", image_bytes, mime_type),
+            }
+        else:
+            files = {}
+
+        if files:
+            resp = await client.post(
+                BING_KNOWLEDGE_URL,
+                params={"mkt": "vi-VN", "setlang": "vi"},
+                headers={**BROWSER_HEADERS, "Referer": "https://www.bing.com/visualsearch"},
+                files=files,
+            )
+            attempts.append(f"bing_knowledge:{resp.status_code}")
+            if resp.status_code == 200 and "application/json" in (resp.headers.get("content-type") or ""):
+                parsed = resp.json()
+                best_guess, matches, similar = _parse_bing_knowledge_json(parsed, max_matches)
+                if best_guess or matches:
+                    return VisionSearchResponse(
+                        ok=True,
+                        engine="bing_visual_knowledge",
+                        best_guess=best_guess,
+                        matches=matches,
+                        similar_images=similar,
+                    )
     except Exception as exc:
+        attempts.append(f"bing_knowledge:err:{type(exc).__name__}")
         logger.debug("Bing knowledge endpoint error: %s", exc)
 
-    # Attempt 1B: Bing sbiupload HTML endpoint
+    # Attempt 1B: Bing HTML visual search (by URL or sbiupload base64)
     try:
-        b64_payload = base64.b64encode(image_bytes).decode("ascii")
-        resp = await client.post(
-            BING_SBI_URL,
-            headers={
-                **BROWSER_HEADERS,
-                "Origin": "https://www.bing.com",
-                "Referer": "https://www.bing.com/images",
-            },
-            data={"imageBin": b64_payload},
-        )
+        if image_url:
+            resp = await client.get(
+                BING_SBI_BY_URL,
+                params={
+                    "view": "detailv2",
+                    "iss": "sbi",
+                    "form": "SBIIRP",
+                    "q": f"imgurl:{image_url}",
+                },
+                headers={**BROWSER_HEADERS, "Referer": "https://www.bing.com/images"},
+            )
+        elif image_bytes:
+            b64_payload = base64.b64encode(image_bytes).decode("ascii")
+            resp = await client.post(
+                BING_SBI_URL,
+                headers={
+                    **BROWSER_HEADERS,
+                    "Origin": "https://www.bing.com",
+                    "Referer": "https://www.bing.com/images",
+                },
+                data={"imageBin": b64_payload},
+            )
+        else:
+            return None
+
+        attempts.append(f"bing_html:{resp.status_code}")
         if resp.status_code == 200 and resp.text:
-            soup = BeautifulSoup(resp.text, "html.parser")
-            best_guess: list[str] = []
-            matches: list[VisionMatchItem] = []
-
-            for sel in (".bestGuess", ".ent_cnt .tit", ".richEntityTitle", "h2.b_entityTitle"):
-                for el in soup.select(sel):
-                    txt = el.get_text(" ", strip=True)
-                    if txt and txt not in best_guess:
-                        best_guess.append(txt)
-
-            for a in soup.select("a.tit, a.ptitle, .pagesIncluding a[href^='http']"):
-                title = a.get_text(" ", strip=True)
-                href = str(a.get("href") or "").strip()
-                if title and href.startswith(("http://", "https://")):
-                    matches.append(
-                        VisionMatchItem(title=title, url=href, domain=_extract_domain(href))
-                    )
-
-            deduped = _dedupe_matches(matches, max_matches)
+            best_guess, deduped = _parse_bing_html(resp.text, max_matches)
             if best_guess or deduped:
                 return VisionSearchResponse(
                     ok=True,
                     engine="bing_sbi_html",
-                    best_guess=best_guess[:8],
+                    best_guess=best_guess,
                     matches=deduped,
                 )
     except Exception as exc:
+        attempts.append(f"bing_html:err:{type(exc).__name__}")
         logger.debug("Bing sbiupload fallback error: %s", exc)
 
     return None
@@ -239,40 +312,60 @@ async def _search_bing_visual(
 
 async def _search_google_lens(
     client: httpx.AsyncClient,
-    image_bytes: bytes,
+    image_bytes: bytes | None,
     mime_type: str,
+    image_url: str | None,
     max_matches: int,
+    attempts: list[str],
 ) -> VisionSearchResponse | None:
-    """Engine 2: Google Lens v3 upload endpoint (best-effort HTML extraction)."""
-    ext = "png" if "png" in mime_type else ("webp" if "webp" in mime_type else "jpg")
+    """Engine 2: Google Lens uploadbyurl / v3 upload endpoint."""
+    cookies = {"SOCS": "CAESHAgBEhJnd3NfMjAyNDA5MDUtMF9SQzIaAnZpIAEaBgiA_MC2Bg"}
     try:
-        resp = await client.post(
-            GOOGLE_LENS_UPLOAD_URL,
-            params={"hl": "vi", "re": "df", "st": "1"},
-            headers={
-                **BROWSER_HEADERS,
-                "Origin": "https://lens.google.com",
-                "Referer": "https://lens.google.com/",
-            },
-            files={"encoded_image": (f"image.{ext}", image_bytes, mime_type)},
-            cookies={"SOCS": "CAESHAgBEhJnd3NfMjAyNDA5MDUtMF9SQzIaAnZpIAEaBgiA_MC2Bg"},
-        )
+        if image_url:
+            resp = await client.get(
+                GOOGLE_LENS_BY_URL,
+                params={"url": image_url, "hl": "vi"},
+                headers={**BROWSER_HEADERS, "Referer": "https://lens.google.com/"},
+                cookies=cookies,
+            )
+        elif image_bytes:
+            ext = "png" if "png" in mime_type else ("webp" if "webp" in mime_type else "jpg")
+            resp = await client.post(
+                GOOGLE_LENS_UPLOAD_URL,
+                params={"hl": "vi", "re": "df", "st": "1"},
+                headers={
+                    **BROWSER_HEADERS,
+                    "Origin": "https://lens.google.com",
+                    "Referer": "https://lens.google.com/",
+                },
+                files={"encoded_image": (f"image.{ext}", image_bytes, mime_type)},
+                cookies=cookies,
+            )
+        else:
+            return None
+
+        attempts.append(f"google_lens:{resp.status_code}")
         if resp.status_code != 200 or not resp.text:
             return None
 
         matches: list[VisionMatchItem] = []
-        best_guess: list[str] = []
-
-        # Extract candidate title/URL pairs embedded in Lens initial data blocks
         for url, title in RE_LENS_QUOTED_TITLES.findall(resp.text):
-            if any(skip in url for skip in ("gstatic.com", "google.com/search", "googleapis.com", "googleusercontent.com")):
+            if any(
+                skip in url
+                for skip in (
+                    "gstatic.com",
+                    "google.com/search",
+                    "googleapis.com",
+                    "googleusercontent.com",
+                    "accounts.google.com",
+                    "policies.google.com",
+                )
+            ):
                 continue
-            clean_title = title.strip()
+            clean_title = _unescape_json_str(title).strip()
             if len(clean_title) < 4:
                 continue
-            matches.append(
-                VisionMatchItem(title=clean_title, url=url, domain=_extract_domain(url))
-            )
+            matches.append(VisionMatchItem(title=clean_title, url=url, domain=_extract_domain(url)))
             if len(matches) >= max_matches * 2:
                 break
 
@@ -286,36 +379,47 @@ async def _search_google_lens(
                 matches=deduped,
             )
     except Exception as exc:
+        attempts.append(f"google_lens:err:{type(exc).__name__}")
         logger.debug("Google Lens fallback error: %s", exc)
     return None
 
 
 async def _search_yandex_cbir(
     client: httpx.AsyncClient,
-    image_bytes: bytes,
+    image_bytes: bytes | None,
     mime_type: str,
+    image_url: str | None,
     max_matches: int,
+    attempts: list[str],
 ) -> VisionSearchResponse | None:
-    """Engine 3: Yandex CBIR upload + imageview HTML parser."""
+    """Engine 3: Yandex CBIR URL or upload + imageview HTML parser."""
     try:
-        upload = await client.post(
-            YANDEX_UPLOAD_URL,
-            params={"cbird": "111", "images_avatars_size": "preview", "images_avatars_namespace": "images-cbir"},
-            headers={**BROWSER_HEADERS, "Content-Type": mime_type},
-            content=image_bytes,
-        )
-        if upload.status_code != 200:
-            return None
-        info = upload.json()
-        img_url = info.get("url")
-        if not img_url:
+        target_img_url = image_url
+        if not target_img_url and image_bytes:
+            upload = await client.post(
+                YANDEX_UPLOAD_URL,
+                params={
+                    "cbird": "111",
+                    "images_avatars_size": "preview",
+                    "images_avatars_namespace": "images-cbir",
+                },
+                headers={**BROWSER_HEADERS, "Content-Type": mime_type},
+                content=image_bytes,
+            )
+            attempts.append(f"yandex_upload:{upload.status_code}")
+            if upload.status_code != 200:
+                return None
+            target_img_url = upload.json().get("url")
+
+        if not target_img_url:
             return None
 
         page = await client.get(
             "https://yandex.com/images/search",
-            params={"rpt": "imageview", "url": img_url},
+            params={"rpt": "imageview", "url": target_img_url},
             headers=BROWSER_HEADERS,
         )
+        attempts.append(f"yandex_page:{page.status_code}")
         if page.status_code != 200 or not page.text:
             return None
 
@@ -348,23 +452,36 @@ async def _search_yandex_cbir(
                 matches=deduped,
             )
     except Exception as exc:
+        attempts.append(f"yandex:err:{type(exc).__name__}")
         logger.debug("Yandex CBIR fallback error: %s", exc)
     return None
 
 
 async def _search_trace_moe(
     client: httpx.AsyncClient,
-    image_bytes: bytes,
+    image_bytes: bytes | None,
     mime_type: str,
+    image_url: str | None,
     max_matches: int,
+    attempts: list[str],
 ) -> VisionSearchResponse | None:
     """Specialized free engine for anime screenshots via Trace.moe public API."""
     try:
-        resp = await client.post(
-            TRACE_MOE_URL,
-            headers={"Content-Type": mime_type, "User-Agent": BROWSER_HEADERS["User-Agent"]},
-            content=image_bytes,
-        )
+        if image_url:
+            resp = await client.get(
+                f"{TRACE_MOE_URL}&url={quote(image_url, safe='')}",
+                headers={"User-Agent": BROWSER_HEADERS["User-Agent"]},
+            )
+        elif image_bytes:
+            resp = await client.post(
+                TRACE_MOE_URL,
+                headers={"Content-Type": mime_type, "User-Agent": BROWSER_HEADERS["User-Agent"]},
+                content=image_bytes,
+            )
+        else:
+            return None
+
+        attempts.append(f"trace_moe:{resp.status_code}")
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -409,6 +526,7 @@ async def _search_trace_moe(
             extra={"top_similarity_pct": round(float(results[0].get("similarity") or 0.0) * 100.0, 2)},
         )
     except Exception as exc:
+        attempts.append(f"trace_moe:err:{type(exc).__name__}")
         logger.debug("Trace.moe search error: %s", exc)
     return None
 
@@ -421,11 +539,18 @@ async def _run_pipeline(req: VisionSearchRequest) -> VisionSearchResponse:
     if SETTINGS.upstream_proxy:
         client_kwargs["proxy"] = SETTINGS.upstream_proxy
 
+    attempts: list[str] = []
+
     async with httpx.AsyncClient(**client_kwargs) as client:
+        image_bytes: bytes | None = None
+        image_url: str | None = None
+        mime_type = req.mime_type or "image/jpeg"
+
         if req.image_base64:
-            image_bytes, mime_type = _decode_base64_image(req.image_base64, req.mime_type)
+            image_bytes, mime_type = _decode_base64_image(req.image_base64, mime_type)
         elif req.image_url:
-            image_bytes, mime_type = await _download_image_from_url(client, req.image_url)
+            image_url = validate_public_url(req.image_url)
+            # Also try downloading bytes lazily if URL-mode engines fail
         else:
             return VisionSearchResponse(ok=False, matches=[], error="Missing image input.")
 
@@ -435,16 +560,32 @@ async def _run_pipeline(req: VisionSearchRequest) -> VisionSearchResponse:
             else [_search_bing_visual, _search_google_lens, _search_yandex_cbir]
         )
 
+        # Pass 1: Use direct image_url if provided (fastest, avoids double bandwidth) or image_bytes
         for engine_fn in engines:
-            result = await engine_fn(client, image_bytes, mime_type, req.max_matches)
+            result = await engine_fn(client, image_bytes, mime_type, image_url, req.max_matches, attempts)
             if result is not None and result.ok and (result.best_guess or result.matches):
+                result.extra = {**result.extra, "attempts": attempts}
                 return result
+
+        # Pass 2: If URL-mode returned nothing (e.g. hotlink blocked), download bytes and retry Bing upload
+        if image_url and image_bytes is None:
+            try:
+                image_bytes, mime_type = await _download_image_from_url(client, image_url)
+                result = await _search_bing_visual(
+                    client, image_bytes, mime_type, None, req.max_matches, attempts
+                )
+                if result is not None and result.ok and (result.best_guess or result.matches):
+                    result.extra = {**result.extra, "attempts": attempts}
+                    return result
+            except Exception as exc:
+                attempts.append(f"download_fallback:err:{type(exc).__name__}")
 
     return VisionSearchResponse(
         ok=False,
         engine=None,
         best_guess=[],
         matches=[],
+        extra={"attempts": attempts},
         error="No visual matches found or upstream engines rate-limited; fallback to vision LLM.",
     )
 

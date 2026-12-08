@@ -113,11 +113,7 @@ def verify_api_key(
     return provided
 
 
-def _is_forbidden_ip(ip_str: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return True
+def _is_forbidden_ip_obj(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return (
         ip.is_private
         or ip.is_loopback
@@ -126,6 +122,14 @@ def _is_forbidden_ip(ip_str: str) -> bool:
         or ip.is_reserved
         or ip.is_unspecified
     )
+
+
+def _is_forbidden_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return _is_forbidden_ip_obj(ip)
 
 
 def validate_public_url(url: str) -> str:
@@ -139,23 +143,29 @@ def validate_public_url(url: str) -> str:
     if host in BLOCKED_HOSTNAMES or host.endswith(".local") or host.endswith(".internal"):
         raise ValueError("Target hostname is not allowed.")
 
-    # Direct IP literal check
+    # Direct IP literal check (only reject if host actually IS a literal IP address)
     try:
-        if _is_forbidden_ip(host):
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if _is_forbidden_ip_obj(literal_ip):
             raise ValueError("Target IP address is not publicly routable.")
         return cleaned
-    except ValueError as exc:
-        if "not publicly routable" in str(exc):
-            raise
 
-    # DNS resolution check (fail closed on private IP; allow unresolved only if DNS is offline)
+    # DNS resolution check for domain hostnames
     try:
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
-        for info in infos:
-            addr = info[4][0]
-            if _is_forbidden_ip(addr):
-                raise ValueError("Resolved target IP address is not publicly routable.")
-    except socket.gaierror:
+    except socket.gaierror as exc:
+        raise ValueError("Unable to resolve target hostname.") from exc
+
+    if not infos:
         raise ValueError("Unable to resolve target hostname.")
+
+    for info in infos:
+        addr = info[4][0]
+        if _is_forbidden_ip(addr):
+            raise ValueError("Resolved target IP address is not publicly routable.")
 
     return cleaned

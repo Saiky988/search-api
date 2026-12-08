@@ -6,8 +6,9 @@ import asyncio
 import base64
 from dataclasses import replace
 import os
+import socket
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 os.environ["SEARCH_API_KEY"] = "test-secret-key-123"
 os.environ["RATE_LIMIT_RPM"] = "1000"
@@ -17,7 +18,7 @@ from fastapi.testclient import TestClient
 import main as app_main
 from app.cache import BoundedTTLCache
 from app.security import validate_public_url
-from app.services.vision_search import _parse_bing_knowledge_json
+from app.services.vision_search import _parse_bing_html, _parse_bing_knowledge_json
 
 
 class TestVPSSearchAPI(unittest.TestCase):
@@ -47,7 +48,7 @@ class TestVPSSearchAPI(unittest.TestCase):
         resp_bearer = self.client.get("/stats", headers={"Authorization": "Bearer test-secret-key-123"})
         self.assertEqual(resp_bearer.status_code, 200)
 
-    def test_ssrf_guard_blocks_private_targets(self) -> None:
+    def test_ssrf_guard_blocks_private_and_allows_public_domains(self) -> None:
         blocked = [
             "http://127.0.0.1:8090/health",
             "http://localhost/admin",
@@ -60,6 +61,18 @@ class TestVPSSearchAPI(unittest.TestCase):
         for url in blocked:
             with self.assertRaises(ValueError, msg=f"Should block {url}"):
                 validate_public_url(url)
+
+        # Public domain resolving to public IP must be allowed
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("208.80.154.240", 443))]
+        public_url = "https://upload.wikimedia.org/wikipedia/commons/a/a8/Tour_Eiffel_Wikimedia_Commons.jpg"
+        with patch("app.security.socket.getaddrinfo", return_value=public_dns):
+            self.assertEqual(validate_public_url(public_url), public_url)
+
+        # Domain resolving to loopback IP must be blocked (DNS rebinding guard)
+        private_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+        with patch("app.security.socket.getaddrinfo", return_value=private_dns):
+            with self.assertRaises(ValueError):
+                validate_public_url("http://rebind.example.com/secret")
 
     def test_cache_eviction_and_hit(self) -> None:
         cache = BoundedTTLCache(max_entries=16, default_ttl_sec=60)
@@ -119,7 +132,7 @@ class TestVPSSearchAPI(unittest.TestCase):
         self.assertEqual(body["matches"], [])
         self.assertIn("timed out", body["error"].lower())
 
-    def test_bing_knowledge_parser(self) -> None:
+    def test_bing_parsers(self) -> None:
         sample = {
             "tags": [
                 {
@@ -147,6 +160,15 @@ class TestVPSSearchAPI(unittest.TestCase):
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0].domain, "en.wikipedia.org")
         self.assertEqual(len(similar), 1)
+
+        html_sample = (
+            '<script>{"actionType":"BestRepresentativeQuery","displayName":"Tour Eiffel",'
+            '"name":"Tour Eiffel Paris","hostPageUrl":"https://fr.wikipedia.org/wiki/Tour_Eiffel"}</script>'
+        )
+        g2, m2 = _parse_bing_html(html_sample, 5)
+        self.assertEqual(g2, ["Tour Eiffel"])
+        self.assertEqual(len(m2), 1)
+        self.assertEqual(m2[0].domain, "fr.wikipedia.org")
 
     def test_extract_blocks_ssrf_url(self) -> None:
         resp = self.client.post(
