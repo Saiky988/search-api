@@ -182,5 +182,35 @@ class TestVPSSearchAPI(unittest.TestCase):
         self.assertIsNotNone(body["error"])
 
 
+    def test_search_fallback_when_primary_region_raises_no_results(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def fake_call(method_name: str, query: str, **kwargs):
+            calls.append((kwargs.get("region", ""), kwargs.get("backend", "")))
+            if kwargs.get("region") == "vn-vi":
+                raise RuntimeError("No results found.")
+            return [
+                {
+                    "title": "Genshin Impact Current Banners",
+                    "body": "Current Phase 1 & Phase 2 banners.",
+                    "href": "https://game8.co/games/Genshin-Impact/archives/297500",
+                }
+            ]
+
+        with patch.object(app_main.WEB_SEARCH, "_call_method_safely", side_effect=fake_call):
+            resp = self.client.post(
+                "/search",
+                json={"query": "Banner genshin hiện tại", "max_results": 3},
+                headers=self.headers,
+            )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["region_used"], "wt-wt")
+        self.assertEqual(len(body["results"]), 1)
+        self.assertEqual(calls[0][0], "vn-vi")
+        self.assertEqual(calls[1][0], "wt-wt")
+
+
 if __name__ == "__main__":
     unittest.main()
